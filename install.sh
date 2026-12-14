@@ -1,8 +1,13 @@
 #!/bin/sh
-# lwdb installer: downloads the release for this machine, checks its SHA-256 and installs it
+# lwdb installer: downloads the release for this machine, checks its signature and SHA-256, and
+# installs it
 # (~/.local/bin/lwdb, the desktop app, the agent skill). Run it again to update.
 #   curl -fsSL https://raw.githubusercontent.com/sibincbaby/lwdb-releases/main/install.sh | sh
 # LWDB_VERSION=v0.2.0 picks a release (default: the latest); LWDB_BIN_DIR overrides ~/.local/bin.
+# Checks (see docs/INSTALL.md): a release from v0.4.7 on must carry a valid signature, checked with
+# ssh-keygen (else nothing is installed). On purpose only: LWDB_ALLOW_UNVERIFIED=1
+# (no ssh-keygen: SHA-256 only), LWDB_VERSION=<old> LWDB_ALLOW_UNSIGNED=1 (a release before signing),
+# LWDB_ALLOW_DOWNGRADE=1 (a lower version than the installed one).
 # Published as install.sh in github.com/sibincbaby/lwdb-releases; the source is scripts/get.sh.
 # Releases come from Firebase Cloud Storage (Google's CDN; `latest` names the newest), else from
 # the GitHub release (scripts/publish.sh puts them in both).
@@ -54,24 +59,85 @@ fetch() {
     fi
 }
 version=${LWDB_VERSION:-}
+explicit=""
+[ -z "$version" ] || explicit=1
 if [ -z "$version" ]; then
     version=$(curl $net -fsSL "$cdn/latest" 2>/dev/null | tr -d ' \r\n') || version=""
 fi
+if [ -z "$version" ]; then
+    # the tag matters (the signature covers it), so GitHub's answer, not its "latest" redirect
+    version=$(curl $net -fsSL https://api.github.com/repos/sibincbaby/lwdb-releases/releases/latest 2>/dev/null |
+        sed -n 's/^ *"tag_name": *"\([^"]*\)".*/\1/p' | head -n 1) || version=""
+fi
 case $version in
-    "" | v[0-9]*.[0-9]*.[0-9]*) ;;
+    v[0-9]*.[0-9]*.[0-9]*) ;;
+    "") echo "lwdb: can't find the latest release; check your internet connection and try again" >&2; exit 1 ;;
     *) echo "lwdb: not a release: $version (e.g. LWDB_VERSION=v0.3.1)" >&2; exit 1 ;;
 esac
-# the package and its checksums from one place
+
+# The release key (Ed25519; the same as PUBLIC_KEY_HEX in crates/lwdb-core/src/update.rs): the
+# signature covers the tag and SHA256SUMS. Releases before v0.4.7 are not signed.
+first_signed=0.4.7
+pubkey='ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIKYyBOSIsD9GfdgGEGQzpBWq8Y2oe0wITXJe8+bm5gHq'
+# "$1" < "$2", as x.y.z
+older() {
+    [ "$1" != "$2" ] && [ "$(printf '%s\n%s\n' "$1" "$2" | sort -t. -k1,1n -k2,2n -k3,3n | head -n 1)" = "$1" ]
+}
+needs_sig() { ! older "${version#v}" "$first_signed"; }
+
+# `latest` is not authenticated: it may only name a release, never pick an unsigned or older one.
+# Moving to a lower version than the installed one needs LWDB_ALLOW_DOWNGRADE=1. (Only this Rust
+# lwdb answers with a "build" of the form 1.2.3+commit; the old Node lwdb is not compared.)
+have=$("${LWDB_BIN_DIR:-$HOME/.local/bin}/lwdb" --version 2>/dev/null |
+    sed -n 's/.*"build": *"\([0-9][0-9]*\.[0-9][0-9]*\.[0-9][0-9]*\)+.*/\1/p' | head -n 1) || have=""
+if [ -n "$have" ] && older "${version#v}" "$have" && [ -z "${LWDB_ALLOW_DOWNGRADE:-}" ]; then
+    echo "lwdb: $version is older than the lwdb you have ($have), so nothing was installed." >&2
+    echo "lwdb: set LWDB_ALLOW_DOWNGRADE=1 to go back on purpose." >&2
+    exit 1
+fi
+
+# the package, its checksums and their signature (the last is missing only for old releases)
 get() {
     again fetch "$1/lwdb-$plat.tar.gz" "$tmp/lwdb-$plat.tar.gz" &&
-        again curl $net -fsSL "$1/SHA256SUMS" -o "$tmp/SHA256SUMS"
+        again curl $net -fsSL "$1/SHA256SUMS" -o "$tmp/SHA256SUMS" || return 1
+    curl $net -fsSL "$1/SHA256SUMS.sshsig" -o "$tmp/SHA256SUMS.sshsig" 2>/dev/null || rm -f "$tmp/SHA256SUMS.sshsig"
 }
-echo "lwdb: downloading lwdb-$plat.tar.gz${version:+ ($version)}"
-if [ -z "$version" ]; then
-    get "$gh/latest/download"
-elif ! get "$cdn/$version"; then
+echo "lwdb: downloading lwdb-$plat.tar.gz ($version)"
+if ! get "$cdn/$version"; then
     echo "lwdb: trying another download source" >&2
     get "$gh/download/$version"
+fi
+
+# ssh-keygen (OpenSSH 8.0 or later) checks it: every Mac has it, and nearly every Linux. macOS's own
+# openssl cannot check Ed25519.
+can_verify() { command -v ssh-keygen >/dev/null 2>&1 && ! ssh-keygen -Y verify 2>&1 | grep -q 'option -- '; }
+if [ -f "$tmp/SHA256SUMS.sshsig" ]; then
+    if can_verify; then
+        printf 'lwdb-release %s\n' "$pubkey" >"$tmp/signers"
+        { printf 'lwdb-release %s\n' "$version"; cat "$tmp/SHA256SUMS"; } >"$tmp/signed"
+        ssh-keygen -Y verify -f "$tmp/signers" -I lwdb-release -n lwdb-release -s "$tmp/SHA256SUMS.sshsig" \
+            <"$tmp/signed" >/dev/null 2>&1 ||
+            { echo "lwdb: the release's signature is not valid, nothing installed (the download may have been tampered with)" >&2; exit 1; }
+    elif [ -n "${LWDB_ALLOW_UNVERIFIED:-}" ]; then
+        echo "lwdb: WARNING: LWDB_ALLOW_UNVERIFIED is set and this machine has no ssh-keygen that can check signatures," >&2
+        echo "lwdb: so the signature was NOT checked; only the SHA-256 from the same server was. Later \`lwdb update\`s do check it." >&2
+    else
+        echo "lwdb: nothing installed: this release is signed, but this machine has no ssh-keygen that can check signatures" >&2
+        echo "lwdb: (needs OpenSSH 8.0 or later). Either:" >&2
+        echo "lwdb:   - install it (the openssh-client package) and run this again, or" >&2
+        echo "lwdb:   - LWDB_ALLOW_UNVERIFIED=1 to install checking only the SHA-256 from the same server." >&2
+        exit 1
+    fi
+elif needs_sig; then
+    echo "lwdb: $version has no signature, nothing installed (every release from v$first_signed on is signed)" >&2
+    exit 1
+elif [ -n "$explicit" ] && [ -n "${LWDB_ALLOW_UNSIGNED:-}" ]; then
+    echo "lwdb: WARNING: $version predates signed releases and has no signature; only its SHA-256 (from the same server) was checked." >&2
+else
+    echo "lwdb: $version is older than the first signed release (v$first_signed) and has no signature, so nothing was installed." >&2
+    [ -n "$explicit" ] || echo "lwdb: (the latest-release pointer named it; that pointer is not authenticated.)" >&2
+    echo "lwdb: to install it anyway, on purpose: LWDB_VERSION=$version LWDB_ALLOW_UNSIGNED=1" >&2
+    exit 1
 fi
 want=$(grep " lwdb-$plat.tar.gz\$" "$tmp/SHA256SUMS" | cut -d' ' -f1)
 if command -v sha256sum >/dev/null; then
@@ -197,3 +263,7 @@ case ":$PATH:" in
     *":${LWDB_BIN_DIR:-$HOME/.local/bin}:"*) ;;
     *) echo "lwdb: add ${LWDB_BIN_DIR:-$HOME/.local/bin} to PATH, e.g. echo 'export PATH=\"\$HOME/.local/bin:\$PATH\"' >> ~/.zshrc" ;;
 esac
+if [ "$(uname -s)" = Darwin ]; then
+    echo "lwdb: the app is signed ad hoc, not notarized by Apple. Installed this way macOS opens it without a prompt."
+    echo "lwdb: a lwdb.app copied from a browser download may be blocked: right-click it and choose Open, or run  xattr -dr com.apple.quarantine <lwdb.app>"
+fi
